@@ -1,0 +1,18 @@
+[project]
+name = "comfyui-selflift-any"
+description = "Wrapper node for SelfLiftH3Sampler allowing any ComfyUI KSAMPLER (e.g. lcm, euler) for MiniMax H3 progressive sampling."
+version = "1.0.0"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+classifiers = ["Operating System :: OS Independent"]
+
+[project.urls]
+Repository = "https://github.com/demon820308/ComfyUI-SelfLift-Any"
+Issues = "https://github.com/demon820308/ComfyUI-SelfLift-Any/issues"
+
+[tool.comfy]
+PublisherId = "demon820308"
+DisplayName = "ComfyUI SelfLift Any Sampler"
+Icon = ""
