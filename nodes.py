@@ -13,7 +13,6 @@ Two front-ends share the same engine:
 """
 
 import logging
-import os
 import time
 
 import torch
@@ -31,27 +30,19 @@ import latent_preview
 from . import selflift
 from . import h3_upscaler
 from . import h3_tiling
-from .diagnostics import log_memory
 
 
 class _StageTimer:
     def __init__(self, stage, device, resolution=None, pixel_scale=1):
         self.stage = stage
-        self.resolution = resolution
-        self.pixel_scale = pixel_scale
-        self.device = torch.device(device)
-        self.synchronize = os.environ.get("SELFLIFT_TIMING_SYNC", "0") == "1" and self.device.type == "cuda"
-        self.started = self.previous = self._now()
-        timing_mode = "CUDA-synchronized wall time" if self.synchronize else "wall time; no forced CUDA sync"
+        self.started = self.previous = time.perf_counter()
         suffix = ""
         if resolution is not None:
-            pixels = tuple(int(value * self.pixel_scale) for value in resolution)
+            pixels = tuple(int(value * pixel_scale) for value in resolution)
             suffix = f" latent={resolution} pixels={pixels}"
-        logging.info("[SelfLift timing] %s start (%s)%s", stage, timing_mode, suffix)
+        logging.info("[SelfLiftAny timing] %s start%s", stage, suffix)
 
     def _now(self):
-        if self.synchronize:
-            torch.cuda.synchronize(self.device)
         return time.perf_counter()
 
     def mark(self, label):
@@ -205,24 +196,6 @@ def _resize_keyframes(cond, h, w):
     return out
 
 
-def _debug_dump(vae, latents):
-    """Decode transition intermediates to PNGs when SELFLIFT_DEBUG=1."""
-    if os.environ.get("SELFLIFT_DEBUG", "0") != "1":
-        return
-    out_dir = os.path.join(os.path.dirname(__file__), "debug")
-    os.makedirs(out_dir, exist_ok=True)
-    logging.warning("SelfLift: debug decoding enabled; intermediate video decodes can substantially increase time and memory")
-    from PIL import Image
-    for name, lat in latents.items():
-        if lat is None:
-            continue
-        img = vae.decode(lat)
-        if img.ndim == 5:
-            img = img.reshape(-1, img.shape[-3], img.shape[-2], img.shape[-1])
-        frame = (img[0].float().cpu().numpy().clip(0.0, 1.0) * 255).round().astype("uint8")
-        Image.fromarray(frame).save(os.path.join(out_dir, name + ".png"))
-
-
 def progressive_sample(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                        transition_step, lowres_scale, rho, w_min, w_max, latent_upsample, latent_lifter=None,
                        highres_tiling=False, model_hires=None):
@@ -367,15 +340,13 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     resolution_scale = (getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1)
                         if video else getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1))
     low_timer = _StageTimer("low_resolution", low_model.load_device, (h, w), resolution_scale)
-    log_memory("low_resolution start", low_model.load_device)
     comfy.samplers.sample(low_model, noise_low, positive_low, negative_low, cfg, low_model.load_device,
                           sampler, sigmas[:transition_step + 1], low_model.model_options,
                           latent_image=low_latent, callback=callback_low,
                           disable_pbar=disable_pbar, seed=seed)
     if low_evaluations != transition_step:
-        raise RuntimeError(f"SelfLift: expected {transition_step} low-resolution callbacks, received {low_evaluations}; check sampler wrappers")
+        raise RuntimeError(f"SelfLiftH3AnY: expected {transition_step} low-resolution callbacks, received {low_evaluations}; check sampler wrappers")
     low_timer.finish()
-    log_memory("low_resolution end", model.load_device)
     transition_timer = _StageTimer("transition", model.load_device, (H, W), resolution_scale)
     low_streams, nested = _streams(transition.pop("state"))
     x0_streams, _ = _streams(transition.pop("x0"))
@@ -387,7 +358,6 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     z0_low_vae = latent_format.process_out(x0_streams[0].float()).to(device)
     del low_latent, noise_low, low_streams, x0_streams, positive_low, negative_low
     transition_timer.mark("prepare_endpoint")
-    log_memory("transition endpoint_ready", model.load_device)
 
     # Artifact-Aware Consistency Lift (Eqs. 4-9); skip branches the weights discard
     need_pix = rho > 0.0 and w_max > 0.0
@@ -396,7 +366,6 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         z0_low_vae, vae, (H, W), latent_upsample, latent_lifter,
         need_lat=need_lat, need_pix=need_pix)
     transition_timer.mark("paired_lifts")
-    log_memory("transition lifts_ready", model.load_device)
     z_lat = latent_format.process_in(z_lat_vae) if z_lat_vae is not None else None
     z_pix = latent_format.process_in(z_pix_vae) if z_pix_vae is not None else None
     z0_high = selflift.artifact_aware_consistency_lift(z_lat, z_pix, rho, w_min, w_max, mask=m_full)
@@ -404,17 +373,9 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         # restore the keep-region with the true original instead of any lifted estimate
         m_cast = m_full.to(device=z0_high.device, dtype=z0_high.dtype)
         z0_high = z0_high * m_cast + video_anchor * (1.0 - m_cast)
-    if os.environ.get("SELFLIFT_DEBUG", "0") == "1":
-        _debug_dump(vae, {
-            "z0_low": z0_low_vae,
-            "z_lat": z_lat_vae,
-            "z_pix": z_pix_vae,
-            "z0_high": latent_format.process_out(z0_high),
-        })
     z0_high = z0_high.to(device)
     del z0_low_vae, z_lat_vae, z_pix_vae, z_lat, z_pix
-    transition_timer.mark("correction_and_debug")
-    log_memory("transition correction_ready", model.load_device)
+    transition_timer.mark("correction")
 
     # Re-noise the corrected video/image endpoint at the sigma of the reused model
     # evaluation, then complete that Euler interval without another denoiser call.
@@ -429,7 +390,6 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     del next_streams, resume_streams
     transition_timer.mark("renoise")
     transition_timer.finish()
-    log_memory("transition end / high_resolution start", model.load_device)
 
     high_evaluations = 0
 
@@ -438,31 +398,30 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         step = high_evaluations
         high_evaluations += 1
         if high_evaluations > total_steps - transition_step:
-            raise RuntimeError("SelfLift: too many high-resolution callbacks for the Euler schedule")
+            raise RuntimeError("SelfLiftH3AnY: too many high-resolution callbacks for the schedule")
         result = callback(step + transition_step, x0, x, total_steps)
         high_timer.mark(f"step {step + 1}/{total_steps - transition_step}" + (" (includes setup)" if step == 0 else ""))
         return result
 
     high_timer = _StageTimer("high_resolution", model.load_device, (H, W), resolution_scale)
     if highres_tiling:
-        logging.info("[SelfLift plan] automatic high-resolution tiling enabled; preparation selects the tile count")
+        logging.info("[SelfLiftAny plan] automatic high-resolution tiling enabled; preparation selects the tile count")
     out = comfy.samplers.sample(high_model, resume_noise, positive, negative, cfg, model.load_device,
                                 sampler, sigmas[transition_step:], high_model.model_options,
                                 latent_image=resume_latent, callback=callback_high,
                                 disable_pbar=disable_pbar, seed=seed)
     del resume_latent, resume_noise
     if high_evaluations != total_steps - transition_step:
-        raise RuntimeError(f"SelfLift: expected {total_steps - transition_step} high-resolution callbacks, received {high_evaluations}; check sampler wrappers")
+        raise RuntimeError(f"SelfLiftH3AnY: expected {total_steps - transition_step} high-resolution callbacks, received {high_evaluations}; check sampler wrappers")
 
     result = latent_image.copy()
     result["samples"] = out.to(device=comfy.model_management.intermediate_device(),
                                 dtype=comfy.model_management.intermediate_dtype())
     high_timer.finish()
-    log_memory("high_resolution end", model.load_device)
     return result
 
 
-class SelfLiftH3Sampler:
+class SelfLiftH3AnY:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {
@@ -508,7 +467,7 @@ class SelfLiftH3Sampler:
 
 
 NODE_CLASS_MAPPINGS = {
-    "SelfLiftH3AnY": SelfLiftH3Sampler,
+    "SelfLiftH3AnY": SelfLiftH3AnY,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {

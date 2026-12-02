@@ -21,8 +21,6 @@ import folder_paths
 
 from comfy.ldm.minimax.vae import LATENTS_MEAN, LATENTS_STD
 
-from .diagnostics import log_memory
-
 _FOLDER = "latent_upscale_models"
 
 if _FOLDER not in folder_paths.folder_names_and_paths:
@@ -241,16 +239,9 @@ _model_cache = {}
 
 def list_upscaler_models():
     try:
-        paths = folder_paths.get_folder_paths(_FOLDER)
+        return sorted(folder_paths.get_filename_list(_FOLDER))
     except KeyError:
         return []
-    names = []
-    for p in paths:
-        for root, _, files in os.walk(p):
-            for f in files:
-                if os.path.splitext(f)[1].lower() in (".pth", ".safetensors"):
-                    names.append(os.path.relpath(os.path.join(root, f), p))
-    return sorted(names)
 
 
 def _detect_arch(sd):
@@ -304,14 +295,7 @@ def _load_model(model_name, device):
     if key in _model_cache:
         return _model_cache[key]
 
-    path = None
-    for p in folder_paths.get_folder_paths(_FOLDER):
-        candidate = os.path.join(p, model_name)
-        if os.path.isfile(candidate):
-            path = candidate
-            break
-    if path is None:
-        raise FileNotFoundError(f"latent upscaler model not found: {model_name} (place it under ComfyUI/models/{_FOLDER}/)")
+    path = folder_paths.get_full_path_or_raise(_FOLDER, model_name)
 
     import comfy.utils
     sd = comfy.utils.load_torch_file(path)
@@ -329,7 +313,7 @@ def _load_model(model_name, device):
             temporal_every=cfg["temporal_every"], temporal_kernel=cfg["temporal_kernel"],
         )
     model.load_state_dict(sd, strict=True, assign=True)
-    model = model.eval().requires_grad_(False)
+    model = model.train(False).requires_grad_(False)
     patcher = comfy.model_patcher.CoreModelPatcher(
         model, load_device=device,
         offload_device=comfy.model_management.unet_offload_device())
@@ -356,7 +340,6 @@ def learned_latent_lift(z0_low, out_hw, model_name, device=None):
     h, w = z0_low.shape[-2], z0_low.shape[-1]
     scale = (H / h + W / w) / 2.0
 
-    log_memory("upscaler before_load", device)
     patcher = _load_model(model_name, device)
     model = patcher.model
     memory_required = _inference_memory_required(model, z0_low, (H, W))
@@ -367,7 +350,7 @@ def learned_latent_lift(z0_low, out_hw, model_name, device=None):
     windows = list(_temporal_windows(length, chunk, overlap)) if chunked else []
     actual_window = max(end - start + 2 * overlap for _, _, start, end in windows) if chunked else length
     budget_window = model.temporal_window_budget(length)
-    logging.info("[SelfLift upscaler] model=%s dtype=%s input=%s target_hw=%s "
+    logging.info("[SelfLiftAny upscaler] model=%s dtype=%s input=%s target_hw=%s "
                  "spatial_lift=(%.4f, %.4f) scale_embedding=%.4f mode=%s "
                  "chunk=%d overlap=%d windows=%d max_input_window=%d budget_window=%d "
                  "estimated_workspace=%.2f MiB",
@@ -376,7 +359,6 @@ def learned_latent_lift(z0_low, out_hw, model_name, device=None):
                  chunk, overlap if chunked else 0, len(windows) if chunked else int(not identity),
                  actual_window if not identity else 0, budget_window, memory_required / 2**20)
     comfy.model_management.load_models_gpu([patcher], memory_required=memory_required)
-    log_memory("upscaler after_load", device)
     dtype = model.conv_in.weight.dtype
     mean = torch.tensor(LATENTS_MEAN, dtype=dtype, device=device).view(1, -1, 1, 1, 1)
     std = torch.tensor(LATENTS_STD, dtype=dtype, device=device).view(1, -1, 1, 1, 1)
@@ -386,5 +368,4 @@ def learned_latent_lift(z0_low, out_hw, model_name, device=None):
         x = (x - mean) / std
         out = model(x, scale=scale, target_size=(z0_low.shape[2], H, W))
         out = (out * std + mean).float().to(comfy.model_management.intermediate_device())
-    log_memory("upscaler end", device)
     return out
